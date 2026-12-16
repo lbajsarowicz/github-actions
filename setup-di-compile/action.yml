@@ -1,26 +1,48 @@
 name: "Magento compilation (setup:di:compile)"
 author: "MageOS"
-description: "A Github Action that runs bin/magento setup:di:compile."
+description: "A Github Action that compiles a store or prepared extension and optionally deploys static content."
 
 inputs:
   php_version:
     required: true
     default: "8.3"
-    description: "PHP version used to run setup:di:compile."
+    description: "PHP version for store mode only; extension mode uses the caller's PHP."
 
   composer_version:
     required: true
     default: "2"
-    description: "The version of composer to use."
+    description: "Composer version for store mode only; extension mode uses the caller's Composer."
+
+  magento_directory:
+    required: false
+    default: ""
+    description: "Prepared Magento directory. Empty keeps the store checkout/install workflow."
+
+  static_content_deploy:
+    required: false
+    default: 'false'
+    description: "Run setup:static-content:deploy after compilation."
+
+  static_content_locales:
+    required: false
+    default: 'en_US'
+    description: "Space-separated locales for static content deployment."
+
+  static_content_jobs:
+    required: false
+    default: '4'
+    description: "Positive integer number of parallel static content deployment jobs."
 
 runs:
   using: composite
   steps:
     - name: Checkout Project
-      uses: actions/checkout@v3
+      if: inputs.magento_directory == ''
+      uses: actions/checkout@v7
 
     - name: Get changed files that could break compilation
-      uses: tj-actions/changed-files@v39
+      if: inputs.magento_directory == ''
+      uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
       id: changed-files
       with:
         files_yaml: |
@@ -31,14 +53,15 @@ runs:
             - '**/*.xml'
 
     - name: Set PHP Version
-      if: steps.changed-files.outputs.magento_any_changed == 'true'
-      uses: shivammathur/setup-php@v2
+      if: inputs.magento_directory == '' && steps.changed-files.outputs.magento_any_changed == 'true'
+      uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
       with:
         php-version: ${{ inputs.php_version }}
         tools: composer:v${{ inputs.composer_version }}
         coverage: none
 
     - uses: mage-os/github-actions/cache-magento@main
+      if: inputs.magento_directory == ''
       with:
         mode: 'store'
 
@@ -48,11 +71,47 @@ runs:
       run: composer install
 
     - name: Enable all modules
-      if: steps.changed-files.outputs.magento_any_changed == 'true'
+      if: inputs.magento_directory != '' || steps.changed-files.outputs.magento_any_changed == 'true'
+      working-directory: ${{ inputs.magento_directory || '.' }}
       shell: bash
       run: php bin/magento module:enable --all
 
     - name: Compile
-      if: steps.changed-files.outputs.magento_any_changed == 'true'
+      if: inputs.magento_directory != '' || steps.changed-files.outputs.magento_any_changed == 'true'
+      working-directory: ${{ inputs.magento_directory || '.' }}
       shell: bash
       run: php bin/magento setup:di:compile
+
+    - name: Deploy static content
+      if: inputs.static_content_deploy == 'true' && (inputs.magento_directory != '' || steps.changed-files.outputs.magento_any_changed == 'true')
+      working-directory: ${{ inputs.magento_directory || '.' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MAGENTO_DIRECTORY: ${{ inputs.magento_directory }}
+        STATIC_CONTENT_LOCALES: ${{ inputs.static_content_locales }}
+        STATIC_CONTENT_JOBS: ${{ inputs.static_content_jobs }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$STATIC_CONTENT_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+          echo '::error::static_content_jobs must be a positive integer.'
+          exit 1
+        fi
+        if [[ -n "$MAGENTO_DIRECTORY" ]]; then
+          config_source="$(php <<'PHP'
+        <?php
+        $config = is_file('app/etc/env.php') ? require 'app/etc/env.php' : [];
+        echo array_key_exists('db', $config) || array_key_exists('install', $config) ? 'database' : 'build';
+        PHP
+          )"
+          if [[ "$config_source" == 'database' ]]; then
+            echo 'Extension deployment: using existing database/install configuration; skipping config helper.'
+          else
+            echo 'Extension deployment: preparing config.php for a build without a database.'
+            php "$ACTION_PATH/static-content-config.php" "$PWD"
+          fi
+        else
+          echo 'Store deployment: using existing project configuration; skipping config helper.'
+        fi
+        read -r -a locales <<< "$STATIC_CONTENT_LOCALES"
+        php -d memory_limit=-1 bin/magento setup:static-content:deploy -f --jobs="$STATIC_CONTENT_JOBS" "${locales[@]}"
